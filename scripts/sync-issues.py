@@ -46,6 +46,7 @@ BACKLOG = Path(__file__).resolve().parent.parent / "issues" / "backlog"
 MARKER = "<!-- forge-issue-id: {} -->"
 MARKER_RE = re.compile(r"<!-- forge-issue-id: ([A-Za-z0-9_.-]+) -->")
 API = "https://api.github.com"
+MAX_ATTEMPTS = 6
 
 
 def parse_file(path):
@@ -121,13 +122,41 @@ def request(method, url, token, payload=None):
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode(errors="replace")[:400]
-        raise SystemExit(f"GitHub API {method} {url} failed: {err.code} {detail}")
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode(errors="replace")[:400]
+            limited = err.code == 429 or (err.code == 403 and "rate limit" in detail.lower())
+            # A rate-limited request was rejected, so repeating it cannot create a
+            # duplicate. Server errors on a POST may have created the issue, so
+            # those (and anything else) stop the run instead of being retried.
+            retry_server_error = err.code >= 500 and method == "GET"
+            if (limited or retry_server_error) and attempt < MAX_ATTEMPTS:
+                wait = retry_wait(err, attempt)
+                print(f"  {err.code} from GitHub, waiting {wait:.0f}s (attempt {attempt}/{MAX_ATTEMPTS})",
+                      flush=True)
+                time.sleep(wait)
+                continue
+            raise SystemExit(f"GitHub API {method} {url} failed: {err.code} {detail}")
+        except (urllib.error.URLError, TimeoutError) as err:
+            if method == "GET" and attempt < MAX_ATTEMPTS:
+                time.sleep(2 * attempt)
+                continue
+            raise SystemExit(f"GitHub API {method} {url} failed: {err}")
+
+
+def retry_wait(err, attempt):
+    """Seconds to wait after a rate-limit or server error."""
+    retry_after = err.headers.get("Retry-After")
+    if retry_after and retry_after.isdigit():
+        return min(float(retry_after) + 1, 300)
+    reset = err.headers.get("X-RateLimit-Reset")
+    if err.headers.get("X-RateLimit-Remaining") == "0" and reset and reset.isdigit():
+        return min(max(float(reset) - time.time(), 1) + 1, 300)
+    return min(30.0 * attempt, 300)
 
 
 def fetch_existing(repo, token):
